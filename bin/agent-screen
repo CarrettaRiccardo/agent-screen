@@ -1,0 +1,494 @@
+#!/bin/bash
+# Private visual handoff from a coding agent to another tailnet device.
+set -uo pipefail
+
+SOURCE=${BASH_SOURCE[0]}
+while [ -L "$SOURCE" ]; do
+  SOURCE_DIR=$(cd -P "$(dirname "$SOURCE")" && pwd)
+  SOURCE=$(readlink "$SOURCE")
+  [[ "$SOURCE" != /* ]] && SOURCE="$SOURCE_DIR/$SOURCE"
+done
+ROOT=$(cd -P "$(dirname "$SOURCE")/.." && pwd)
+
+STATE_HOME=${AGENT_SCREEN_STATE_HOME:-"$HOME/Library/Application Support/AgentScreen"}
+MEDIA_HOME=${AGENT_SCREEN_MEDIA_HOME:-"$HOME/Library/Caches/AgentScreen/media"}
+RUN="$STATE_HOME/run"
+FILE_SERVER="$ROOT/lib/file_server.py"
+PROXY="$ROOT/lib/proxy.py"
+WORKER="$ROOT/lib/live_worker.sh"
+CAPTURE="$ROOT/bin/agent-screen-capture"
+FILES_LABEL="io.agentscreen.files"
+FILES_PORT_BASE=${AGENT_SCREEN_PORT:-18899}
+WEB_PORT_BASE=${AGENT_SCREEN_WEB_PORT:-18443}
+DEFAULT_TTL=${AGENT_SCREEN_TTL:-1800}
+MEDIA_TTL=${AGENT_SCREEN_MEDIA_TTL:-3600}
+JSON_OUTPUT=0
+
+mkdir -p "$RUN" "$MEDIA_HOME"
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+note() { printf '%s\n' "$*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+token() { openssl rand -hex 12; }
+
+if [ "${1:-}" = "--json" ]; then JSON_OUTPUT=1; shift; fi
+
+python_bin() {
+  command -v python3 2>/dev/null || die "python3 is required"
+}
+
+job_running() {
+  launchctl print "gui/$(id -u)/$1" 2>/dev/null | grep -q 'state = running'
+}
+
+launch_job() {
+  local label=$1 output=$2; shift 2
+  launchctl remove "$label" >/dev/null 2>&1 || true
+  launchctl submit -l "$label" -o "$output" -e "$output" -- "$@"
+}
+
+port_free() { ! nc -z "${TS_IP:-127.0.0.1}" "$1" 2>/dev/null; }
+free_port() {
+  local port=$1
+  while ! port_free "$port"; do port=$((port + 1)); done
+  echo "$port"
+}
+
+require_tailnet() {
+  have tailscale || die "Tailscale CLI not found. Install Tailscale and run tailscale up."
+  local state
+  state=$(tailscale status --json 2>/dev/null | "$(python_bin)" -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", ""))' 2>/dev/null)
+  [ "$state" = "Running" ] || die "Tailscale is not running. Run: tailscale up"
+  TS_IP=$(tailscale ip -4 2>/dev/null | head -1)
+  [ -n "$TS_IP" ] || die "could not determine the Tailscale IPv4 address"
+  TS_HOST=$(tailscale status --json 2>/dev/null | "$(python_bin)" -c 'import json,sys; print(json.load(sys.stdin).get("Self", {}).get("DNSName", "").rstrip("."))' 2>/dev/null)
+  # The raw tailnet IP works even when MagicDNS is disabled. Users who prefer a
+  # DNS name can set AGENT_SCREEN_HOST explicitly.
+  HOST=${AGENT_SCREEN_HOST:-$TS_IP}
+}
+
+files_running() { job_running "$FILES_LABEL"; }
+
+ensure_files() {
+  if files_running && [ "$(cat "$RUN/files.ip" 2>/dev/null)" = "$TS_IP" ]; then
+    FILES_PORT=$(cat "$RUN/files.port")
+    return
+  fi
+  launchctl remove "$FILES_LABEL" >/dev/null 2>&1 || true
+  FILES_PORT=$(free_port "$FILES_PORT_BASE")
+  launch_job "$FILES_LABEL" "$RUN/files.log" "$(python_bin)" "$FILE_SERVER" "$TS_IP" "$FILES_PORT" "$MEDIA_HOME"
+  echo "$FILES_PORT" >"$RUN/files.port"
+  echo "$TS_IP" >"$RUN/files.ip"
+  sleep 0.3
+  files_running || die "could not start the tailnet media server; see $RUN/files.log"
+}
+
+sim_booted() { xcrun simctl list devices booted 2>/dev/null | grep -q Booted; }
+android_online() { have adb && adb get-state 2>/dev/null | grep -q '^device$'; }
+
+png_strip() {
+  "$(python_bin)" -c '
+import sys
+data = sys.stdin.buffer.read()
+signature = b"\x89PNG\r\n\x1a\n"
+index = data.find(signature)
+sys.stdout.buffer.write(data[index:] if index >= 0 else b"")
+'
+}
+
+default_target() {
+  if sim_booted; then echo sim
+  elif android_online; then echo android
+  else echo screen
+  fi
+}
+
+require_screen_grant() {
+  local probe="$RUN/screen-permission.png"
+  rm -f "$probe"
+  screencapture -x -t png "$probe" 2>/dev/null
+  if [ ! -s "$probe" ]; then
+    die "Screen Recording permission is missing. Enable it for your terminal or agent app in System Settings > Privacy & Security > Screen & System Audio Recording, then fully restart that app."
+  fi
+  rm -f "$probe"
+}
+
+save_session() {
+  local id=$1 kind=$2 target=$3 url=$4; shift 4
+  "$(python_bin)" - "$RUN/$id.json" "$id" "$kind" "$target" "$url" "$@" <<'PY'
+import json, sys, time
+path, session_id, kind, target, url, *jobs = sys.argv[1:]
+with open(path, "w") as output:
+    json.dump({
+        "id": session_id,
+        "kind": kind,
+        "target": target,
+        "url": url,
+        "jobs": jobs,
+        "started": int(time.time()),
+    }, output)
+PY
+}
+
+arm_watchdog() {
+  local id=$1 ttl=$2 session="agent-screen-watchdog-$1"
+  screen -dmS "$session" /bin/bash -c 'sleep "$1"; AGENT_SCREEN_WATCHDOG="screen:$2" "$3" stop "$4"' _ "$ttl" "$session" "$ROOT/bin/agent-screen" "$id"
+  echo "screen:$session"
+}
+
+emit() {
+  local url=$1 kind=$2 target=$3 id=$4 expires=$5
+  if [ "$JSON_OUTPUT" = 1 ]; then
+    "$(python_bin)" - "$url" "$kind" "$target" "$id" "$expires" <<'PY'
+import json, sys
+print(json.dumps(dict(zip(("url", "kind", "target", "id", "expires_in"), sys.argv[1:]))))
+PY
+  else
+    printf '\n%s\n%s %s | expires in %s | stop: agent-screen stop %s\n\n' "$url" "$kind" "$target" "$expires" "$id"
+  fi
+}
+
+gc_media() {
+  find "$MEDIA_HOME" -maxdepth 1 -type f -mmin +1440 -delete 2>/dev/null || true
+}
+
+start_static_session() {
+  local id=$1 kind=$2 target=$3 url=$4 ttl=$5 watchdog
+  watchdog=$(arm_watchdog "$id" "$ttl")
+  save_session "$id" "$kind" "$target" "$url" "$watchdog"
+  emit "$url" "$kind" "$target" "$id" "${ttl}s"
+}
+
+cmd_shot() {
+  local target="" web_url="http://localhost:3000"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --url) web_url=$2; shift 2 ;;
+      *) target=$1; shift ;;
+    esac
+  done
+  target=${target:-$(default_target)}
+  gc_media
+  require_tailnet
+  ensure_files
+  local id output
+  id=$(token)
+  output="$MEDIA_HOME/$id.png"
+
+  case "$target" in
+    sim)
+      sim_booted || die "no booted iOS Simulator"
+      xcrun simctl io booted screenshot "$output" >/dev/null 2>&1 || die "simulator screenshot failed"
+      ;;
+    android)
+      android_online || die "no Android device"
+      adb exec-out screencap -p 2>/dev/null | png_strip >"$output"
+      ;;
+    screen)
+      require_screen_grant
+      screencapture -x -t png "$output" || die "desktop screenshot failed"
+      ;;
+    web)
+      local chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+      [ -x "$chrome" ] || die "Google Chrome is required for web screenshots"
+      "$chrome" --headless --disable-gpu --hide-scrollbars --window-size=430,932 --screenshot="$output" "$web_url" >/dev/null 2>&1
+      ;;
+    *) die "unknown target: $target" ;;
+  esac
+
+  [ -s "$output" ] || die "capture produced an empty image"
+  start_static_session "$id" shot "$target" "http://$HOST:$FILES_PORT/$id.png" "$MEDIA_TTL"
+}
+
+cmd_clip() {
+  local target="" seconds=10
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --secs|-s) seconds=$2; shift 2 ;;
+      *) target=$1; shift ;;
+    esac
+  done
+  target=${target:-$(default_target)}
+  require_tailnet
+  ensure_files
+  local id output
+  id=$(token)
+  output="$MEDIA_HOME/$id.mp4"
+  note "Recording ${seconds}s of $target..."
+
+  case "$target" in
+    sim)
+      sim_booted || die "no booted iOS Simulator"
+      xcrun simctl io booted recordVideo --codec h264 --force "$output" >/dev/null 2>&1 &
+      local recorder=$!
+      sleep "$seconds"
+      kill -INT "$recorder" 2>/dev/null || true
+      wait "$recorder" 2>/dev/null || true
+      ;;
+    android)
+      android_online || die "no Android device"
+      [ "$seconds" -gt 180 ] && seconds=180
+      adb exec-out screenrecord --output-format=h264 --time-limit "$seconds" - 2>/dev/null \
+        | ffmpeg -y -hide_banner -loglevel error -f h264 -i - -c:v copy "$output"
+      ;;
+    screen)
+      require_screen_grant
+      local movie="$MEDIA_HOME/$id.mov"
+      screencapture -v -V "$seconds" -x "$movie" >/dev/null 2>&1
+      ffmpeg -y -hide_banner -loglevel error -i "$movie" -c copy -movflags +faststart "$output"
+      rm -f "$movie"
+      ;;
+    *) die "clip does not support target: $target" ;;
+  esac
+
+  [ -s "$output" ] || die "recording produced no file"
+  start_static_session "$id" clip "$target" "http://$HOST:$FILES_PORT/$id.mp4" "$MEDIA_TTL"
+}
+
+write_player() {
+  local directory=$1
+  cat >"$directory/index.html" <<'HTML'
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>AgentScreen Live</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; background: #090b0f; overflow: hidden; }
+    body { display: grid; place-items: center; font: 14px system-ui, sans-serif; color: #fff; }
+    video { width: 100%; height: 100%; object-fit: contain; background: #090b0f; }
+    #state { position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); padding: 9px 13px; border: 0; border-radius: 999px; background: rgba(9,11,15,.82); color: #fff; font: inherit; cursor: pointer; backdrop-filter: blur(12px); }
+    #state[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <video id="video" controls autoplay muted playsinline></video>
+  <button id="state" type="button">Connecting...</button>
+  <script>
+    const video = document.querySelector('#video');
+    const state = document.querySelector('#state');
+    const source = 'index.m3u8';
+    const play = () => video.play().then(() => { state.hidden = true; }).catch(() => {
+      state.textContent = 'Tap to play';
+      state.hidden = false;
+    });
+    state.addEventListener('click', play);
+    video.addEventListener('playing', () => { state.hidden = true; });
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = source;
+      video.addEventListener('canplay', play, { once: true });
+    } else {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.6.16/dist/hls.min.js';
+      script.onload = () => {
+        if (!window.Hls || !Hls.isSupported()) {
+          state.textContent = 'This browser cannot play HLS video.';
+          return;
+        }
+        const hls = new Hls({ lowLatencyMode: true, liveSyncDurationCount: 3 });
+        hls.loadSource(source);
+        hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, play);
+        hls.on(Hls.Events.ERROR, (_, data) => {
+          if (data.fatal) state.textContent = 'Reconnecting...';
+        });
+      };
+      script.onerror = () => { state.textContent = 'Could not load the browser player.'; };
+      document.head.appendChild(script);
+    }
+  </script>
+</body>
+</html>
+HTML
+}
+
+cmd_live() {
+  local target="" ttl=$DEFAULT_TTL
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ttl) ttl=$2; shift 2 ;;
+      *) target=$1; shift ;;
+    esac
+  done
+  target=${target:-$(default_target)}
+  require_tailnet
+  ensure_files
+  have ffmpeg || die "ffmpeg is required"
+  [ -x "$CAPTURE" ] || die "capture binary missing; reinstall AgentScreen"
+
+  local id directory log session fifo="" watchdog url
+  id=$(token)
+  directory="$MEDIA_HOME/$id"
+  log="$RUN/$id.log"
+  session="agent-screen-$id"
+  mkdir -p "$directory"
+
+  case "$target" in
+    sim)
+      sim_booted || die "no booted iOS Simulator"
+      require_screen_grant
+      ;;
+    screen)
+      require_screen_grant
+      ;;
+    android)
+      android_online || die "no Android device"
+      fifo="$RUN/$id.h264"
+      mkfifo "$fifo"
+      ;;
+    *) die "live does not support target: $target" ;;
+  esac
+
+  screen -dmS "$session" /bin/bash -c 'exec "$1" "$2" "$3" "$4" "$5" >"$6" 2>&1' _ "$WORKER" "$ROOT" "$target" "$directory" "$fifo" "$log"
+
+  local ready=""
+  for _ in $(seq 1 60); do
+    if [ -s "$directory/index.m3u8" ] && ls "$directory"/seg*.m4s >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.25
+  done
+  if [ -z "$ready" ]; then
+    screen -S "$session" -X quit >/dev/null 2>&1 || true
+    rm -rf "$directory"
+    die "capture did not produce video; see $log"
+  fi
+
+  write_player "$directory"
+  url="http://$HOST:$FILES_PORT/$id/index.html"
+  watchdog=$(arm_watchdog "$id" "$ttl")
+  save_session "$id" live "$target" "$url" "screen:$session" "$watchdog"
+  emit "$url" live "$target" "$id" "${ttl}s"
+}
+
+cmd_web() {
+  local port=3000 ttl=$DEFAULT_TTL
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port|-p) port=$2; shift 2 ;;
+      --ttl) ttl=$2; shift 2 ;;
+      *) die "unknown web option: $1" ;;
+    esac
+  done
+  require_tailnet
+  nc -z 127.0.0.1 "$port" 2>/dev/null || die "nothing is listening on localhost:$port"
+  local id listen label watchdog url
+  id=$(token)
+  listen=$(free_port "$WEB_PORT_BASE")
+  label="io.agentscreen.web.$id"
+  launch_job "$label" "$RUN/$id.log" "$(python_bin)" "$PROXY" "$TS_IP" "$listen" "$port"
+  sleep 0.3
+  job_running "$label" || die "could not start the web proxy"
+  url="http://$HOST:$listen/"
+  watchdog=$(arm_watchdog "$id" "$ttl")
+  save_session "$id" web "localhost:$port" "$url" "$label" "$watchdog"
+  emit "$url" web "localhost:$port" "$id" "${ttl}s"
+}
+
+stop_one() {
+  local id=$1 file="$RUN/$1.json"
+  [ -f "$file" ] || return 1
+  while IFS= read -r job; do
+    [ "$job" = "${AGENT_SCREEN_WATCHDOG:-}" ] && continue
+    case "$job" in
+      screen:*) screen -S "${job#screen:}" -X quit >/dev/null 2>&1 || true ;;
+      io.agentscreen.*) launchctl remove "$job" >/dev/null 2>&1 || true ;;
+    esac
+  done < <("$(python_bin)" -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1])).get("jobs", [])))' "$file")
+  rm -f "$file" "$RUN/$id.log" "$RUN/$id.h264" "$RUN/$id.watchdog.log"
+  rm -rf "$MEDIA_HOME/$id" "$MEDIA_HOME/$id.png" "$MEDIA_HOME/$id.mp4"
+  printf 'stopped %s\n' "$id"
+  if [ -n "${AGENT_SCREEN_WATCHDOG:-}" ]; then
+    case "$AGENT_SCREEN_WATCHDOG" in
+      screen:*) screen -S "${AGENT_SCREEN_WATCHDOG#screen:}" -X quit >/dev/null 2>&1 || true ;;
+      io.agentscreen.*) launchctl remove "$AGENT_SCREEN_WATCHDOG" >/dev/null 2>&1 || true ;;
+    esac
+  fi
+}
+
+cmd_stop() {
+  if [ $# -gt 0 ]; then
+    stop_one "$1" || note "no such session: $1"
+  else
+    local found=0
+    for file in "$RUN"/*.json; do
+      [ -e "$file" ] || continue
+      found=1
+      stop_one "$(basename "$file" .json)"
+    done
+    [ "$found" = 1 ] || note "no active sessions"
+  fi
+  if ! ls "$RUN"/*.json >/dev/null 2>&1; then
+    launchctl remove "$FILES_LABEL" >/dev/null 2>&1 || true
+  fi
+}
+
+cmd_status() {
+  local found=0
+  for file in "$RUN"/*.json; do
+    [ -e "$file" ] || continue
+    found=1
+    "$(python_bin)" - "$file" <<'PY'
+import json, sys, time
+data = json.load(open(sys.argv[1]))
+age = (int(time.time()) - data["started"]) // 60
+print(f'{data["id"]}  {data["kind"]:<5} {data["target"]:<18} {age:>3}m  {data["url"]}')
+PY
+  done
+  [ "$found" = 1 ] || echo "no active sessions"
+}
+
+cmd_doctor() {
+  local failures=0
+  required() {
+    if eval "$2" >/dev/null 2>&1; then printf 'ok   %s\n' "$1"
+    else printf 'no   %s - %s\n' "$1" "$3"; failures=$((failures + 1)); fi
+  }
+  optional() {
+    if eval "$2" >/dev/null 2>&1; then printf 'ok   %s\n' "$1"
+    else printf '%s\n' "--   $1 - optional"; fi
+  }
+  required "macOS" '[ "$(uname -s)" = Darwin ]' "macOS is currently required"
+  required "Tailscale" 'have tailscale' "install Tailscale"
+  required "tailnet connection" 'tailscale status --json 2>/dev/null | grep -q Running' "run tailscale up"
+  required "FFmpeg" 'have ffmpeg' "brew install ffmpeg"
+  required "capture binary" '[ -x "$CAPTURE" ]' "run ./install.sh"
+  required "detached sessions" 'have screen' "screen is included with macOS"
+  optional "iOS Simulator" 'sim_booted'
+  optional "Android device" 'android_online'
+  if screencapture -x -t png "$RUN/doctor-screen.png" >/dev/null 2>&1 && [ -s "$RUN/doctor-screen.png" ]; then
+    printf 'ok   Screen Recording permission\n'
+  else
+    printf '%s\n' '--   Screen Recording permission - needed only for desktop and live Simulator capture'
+  fi
+  rm -f "$RUN/doctor-screen.png"
+  [ "$failures" = 0 ] || exit 1
+}
+
+usage() {
+  cat <<'TEXT'
+AgentScreen - see what your coding agent sees
+
+Usage:
+  agent-screen [--json] shot [sim|android|screen|web] [--url URL]
+  agent-screen [--json] clip [sim|android|screen] [--secs N]
+  agent-screen [--json] live [sim|android|screen] [--ttl SECONDS]
+  agent-screen [--json] web --port PORT [--ttl SECONDS]
+  agent-screen status
+  agent-screen stop [SESSION_ID]
+  agent-screen doctor
+TEXT
+}
+
+case "${1:-}" in
+  shot) shift; cmd_shot "$@" ;;
+  clip) shift; cmd_clip "$@" ;;
+  live) shift; cmd_live "$@" ;;
+  web) shift; cmd_web "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  stop) shift; cmd_stop "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  help|-h|--help|'') usage ;;
+  *) die "unknown command: $1 (run: agent-screen help)" ;;
+esac

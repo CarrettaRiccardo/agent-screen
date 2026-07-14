@@ -1,0 +1,4 @@
+interface:
+  display_name: "AgentScreen"
+  short_description: "See what your coding agent sees"
+  default_prompt: "Use $agent-screen to show me the current app or stream your work."
